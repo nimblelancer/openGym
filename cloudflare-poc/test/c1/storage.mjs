@@ -70,18 +70,18 @@ export function resolveEntry(inv,ref){
 }
 export async function publish(fs,path,bytes,until=Date.now()+LIMIT.operation){
   requireThat(Buffer.isBuffer(bytes)&&bytes.length<=LIMIT.bytes);
-  const remaining=deadline(until),root=await list(fs,'',remaining),[ns,name]=path.split('/');
+  const remaining=deadline(until),parts=path.split('/');requireThat(parts.length===2);const [ns,name]=parts,root=await list(fs,'',remaining);
   requireThat(ns===REC?/^[a-f0-9]{64}\.json$/.test(name):ns===EVD&&/^[a-f0-9]{64}\.bin$/.test(name));
   if(root.includes(ns))requireThat(!(await list(fs,ns,remaining)).includes(name));
   await bounded(()=>fs.writeFile({path,directory:DIRECTORY,data:bytes.toString('base64'),recursive:true}),remaining());
-  requireThat((await exact(fs,path,remaining,LIMIT.bytes)).equals(bytes));return path;
+  requireThat((await exact(fs,path,remaining,LIMIT.bytes)).equals(bytes));remaining();return path;
 }
 // Expected inventory tracks only this driver's successful writes. Independent
 // publications cause HOLD, never replacement. Checks are observations, not CAS.
 export async function vault(fs){
-  let expected=await inventory(fs);requireThat(expected.complete);
-  const check=async(until=Date.now()+LIMIT.operation)=>{const current=await inventory(fs,until);requireThat(rawMatches(expected,current));return current};
-  const add=async(path,bytes,until)=>{await check(until);await publish(fs,path,bytes,until);const next=new Map(expected.raw);next.set(path,bytes);expected={...expected,raw:next};expected=await check(until);return expected};
+  let expected=await inventory(fs),failed=false;requireThat(expected.complete);
+  const check=async(until=Date.now()+LIMIT.operation)=>{requireThat(!failed);const current=await inventory(fs,until);requireThat(rawMatches(expected,current));return current};
+  const add=async(path,bytes,until)=>{try{await check(until);await publish(fs,path,bytes,until);const next=new Map(expected.raw);next.set(path,bytes);expected={...expected,raw:next};expected=await check(until);return expected}catch(e){failed=true;throw e}};
   return {check,async evidence(bytes,until=Date.now()+LIMIT.operation){const i=id();await add(evidencePath(i),bytes,until);return {id:i,sha256:sha(bytes),byteLength:bytes.length}},
     async record(r,until=Date.now()+LIMIT.operation){const bytes=Buffer.from(canonical(r));decode(bytes,r.id);await add(recordPath(r.id),bytes,until);return r}};
 }

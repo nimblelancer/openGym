@@ -1,7 +1,7 @@
 // Pure fixture planner and comparison. Unknown transformation => HOLD.
 // No writes, network calls, credentials or destructive actions here.
-import {canonical,parse,record,logical,refEntry,D,sha,id,same,obj,hex,requireThat,wid,keys,serverIdentity} from './contract.mjs';
-import {resolveBytes,resolveEntry} from './storage.mjs';
+import {canonical,parse,decode,record,logical,refEntry,D,sha,id,same,obj,hex,requireThat,wid,keys,serverIdentity} from './contract.mjs';
+import {resolveBytes,resolveEntry,recordPath,evidencePath} from './storage.mjs';
 import {transition,forClient} from '../../src/sync/transition.js';
 import {mergeStates} from '../../../frontend/src/lib/sync-merge.js';
 import {referencedFiles} from '../../../frontend/src/lib/media-refs.js';
@@ -9,7 +9,7 @@ const B=v=>Buffer.from(canonical(v));
 const equal=(a,b)=>a!==undefined&&b!==undefined&&same(a,b);
 const HOLD=reason=>({status:'RECOVERY_HOLD',reason});
 export function scope(inv,auth,fresh=new Set()){
-  const raw=[...inv.raw.keys()], statuses=[], seen=new Map(),digests=new Map();let complete=inv.complete&&validGraph(inv);
+  const raw=[...inv.raw.keys()], statuses=[], seen=new Map(),digests=new Map();let complete=inv.complete&&validGraph(inv)&&rawMedia(inv).complete;
   for(const r of inv.records.values())if(r.type==='entry'){
     try{
       resolveEntry(inv,refEntry(r));
@@ -21,9 +21,9 @@ export function scope(inv,auth,fresh=new Set()){
     }catch{complete=false;statuses.push({id:r.id,status:'CORRUPT_OR_UNREADABLE'})}
   }
   // Any legacy or mirror source stays in raw inventory, regardless of logical status.
-  if(!complete)for(const s of statuses)if(s.status==='PLAN_ELIGIBLE')s.status='RECOVERY_HOLD';
   const legacy=[];for(const path of ['gym_stash','opengym-stash.json'])if(inv.raw.has(path)){try{for(const [selector,e] of Object.entries(parse(inv.raw.get(path))))legacy.push({path,selector,status:e.cleared?'RAW_RETAINED':'RECOVERY_HOLD'})}catch{complete=false}}
-  return {raw,statuses,legacy,complete};
+  if(!complete)for(const s of statuses)if(s.status==='PLAN_ELIGIBLE')s.status='RECOVERY_HOLD';
+  return {raw,statuses,legacy,complete,orphans:orphanEvidence(inv),rawCopies:inv.copies?.map(({medium,path})=>({medium,path}))??raw.map(path=>({path}))};
 }
 // Enumerate actual application refs plus a conservative structural scan that
 // refuses malformed hash/size shapes (including unknown future refs).
@@ -94,11 +94,17 @@ export function compare(inv,intent,observation,auth,localProof){
     const ack=observation.ack.body;requireThat(ack?.ok===true&&wid(ack.wid)&&ack.rev===b.base.rev+1);
     const data=observation.data,rev=observation.rev,doc=data?.body?.state;
     requireThat(data?.status===200&&rev?.status===200&&obj(doc)&&doc._wid===ack.wid&&rev.body.wid===ack.wid&&doc._rev===data.body.rev&&rev.body.rev===doc._rev);
+    return proveDisposition(inv,b,es,base,w,ack,doc,localProof,true);
+  }catch{return HOLD('authority-or-evidence')}
+}
+// Deterministic content proof only. No authority or acknowledgement is fabricated
+// when checking historical records: stored bytes cannot recreate a live capability.
+function proveDisposition(inv,b,es,base,w,ack,doc,localProof,actualAck=false){
     // C1 positive subset: stamped, time-independent, no hidden-state-dependent
     // transformation. Two clock evaluations must yield identical entire client state.
     if(w.stamped!==true||doc._rev!==ack.rev||w.state.deleted||w.state.resetAt||base?.deleted||base?.resetAt)return {status:'ACK_OBSERVED',reason:'unsupported-transform'};
     const x=transition(base,w,{now:1000000000000,wid:()=>ack.wid}),y=transition(base,w,{now:2000000000000,wid:()=>ack.wid});
-    requireThat(x.status===200&&y.status===200&&same(forClient(x.next),forClient(y.next))&&same(forClient(x.next),doc)&&same(x.body,ack));
+    requireThat(x.status===200&&y.status===200&&same(forClient(x.next),forClient(y.next))&&same(forClient(x.next),doc)&&x.body.rev===ack.rev&&x.body.wid===ack.wid&&(!actualAck||same(x.body,ack)));
     const dispositions=[];
     for(const r of es){
       const comparisons=[];
@@ -124,7 +130,6 @@ export function compare(inv,intent,observation,auth,localProof){
     }
     for(const f of b.obligations.media){const p=localProof.media.find(x=>x.entryId===f.entryId&&x.sha256===f.sha256&&x.byteLength===f.byteLength);requireThat(p);const bytes=resolveBytes(inv,p.evidence);requireThat(sha(bytes)===f.sha256&&bytes.length===f.byteLength)}
     return {status:'RECEIPT_CANDIDATE',ack:{rev:ack.rev,wid:ack.wid},doc,dispositions,localProof};
-  }catch{return HOLD('authority-or-evidence')}
 }
 // A durable receipt is not independently sufficient. The driver must retain a
 // live capability tying it to a verified attempt; a restart has no capability.
@@ -145,12 +150,13 @@ export function receiptStatus(inv,receipt,auth,live,observation){
 // cannot be treated as a complete inventory. This is graph integrity, not ACK.
 export function validGraph(inv){
   try{
-    requireThat(inv.complete);const attempts=new Set();
+    requireThat(inv.complete);const attempts=new Set(),receipts=new Set(),events=new Map();
+    for(const [path,bytes] of inv.raw)if(path.startsWith('p7-c1-records/')){const m=/^p7-c1-records\/([a-f0-9]{64})\.json$/.exec(path);requireThat(m&&inv.records.has(m[1])&&same(decode(bytes,m[1]),inv.records.get(m[1])))}
     for(const r of inv.records.values()){
-      const b=r.body;
-      if(r.type==='entry'){resolveEntry(inv,refEntry(r));continue}
+      const b=r.body;requireThat(inv.raw.get(recordPath(r.id))?.equals(B(r)));
+      if(r.type==='entry'){resolveEntry(inv,refEntry(r));const prev=events.get(b.eventId);requireThat(!prev||same(logical(prev.body),logical(b)));events.set(b.eventId,r);continue}
       const entries=b.entries.map(e=>resolveEntry(inv,e));
-      requireThat(entries.every(e=>e.body.owner===b.owner&&e.body.server===b.server));
+      requireThat(entries.every(e=>e.body.owner===b.owner&&e.body.server===b.server&&e.body.kind==='owned'&&e.body.source.medium==='synthetic-new-event')&&new Set(entries.map(e=>e.body.eventId)).size===entries.length);
       if(r.type==='intent'){
         requireThat(!attempts.has(b.attemptId));attempts.add(b.attemptId);
         const raw=resolveBytes(inv,b.base.stateBytes),state=parse(raw,{exact:true});
@@ -158,16 +164,31 @@ export function validGraph(inv){
         const planned=resolveBytes(inv,b.planned.stateBytes),wire=resolveBytes(inv,b.wire),w=parse(wire);
         keys(w,b.base.rev===0?'state baseRev stamped':'state baseRev baseWid stamped');
         requireThat(typeof w.stamped==='boolean'&&w.baseRev===b.base.rev&&(w.baseWid??null)===b.base.wid&&D('planned-state',planned)===b.planned.stateDigest&&D('wire',wire)===b.wireDigest&&same(parse(planned,{exact:true}),w.state)&&same(obligations(entries),b.obligations));
+        let expected=state;for(const e of entries)expected=expected===null?structuredClone(e.body.payload):mergeStates(expected,e.body.payload);requireThat(same(expected,w.state));
       }else{
         const intent=inv.records.get(b.intent.id);requireThat(intent?.type==='intent'&&intent.bodyDigest===b.intent.bodyDigest);
-        const a=intent.body;requireThat(b.attemptId===a.attemptId&&b.owner===a.owner&&b.server===a.server&&b.epochId===a.epochId&&b.wireDigest===a.wireDigest&&same(b.entries,a.entries));
+        const a=intent.body;requireThat(!receipts.has(a.attemptId));receipts.add(a.attemptId);requireThat(b.attemptId===a.attemptId&&b.owner===a.owner&&b.server===a.server&&b.epochId===a.epochId&&b.wireDigest===a.wireDigest&&same(b.entries,a.entries));
         const bytes=resolveBytes(inv,b.committed.stateBytes),state=parse(bytes,{exact:true});
         requireThat(D('committed-client-state',bytes)===b.committed.stateDigest&&state?._wid===b.committed.wid&&state?._rev===b.committed.rev&&b.ack.wid===b.committed.wid&&b.ack.rev===a.base.rev+1);
-        for(const d of b.disposition){const e=parse(resolveBytes(inv,d.evidence),{exact:true});keys(e,'proof digest');requireThat(e.digest===D('disposition',canonical(e.proof)))}
-        for(const p of b.localProof.active)resolveBytes(inv,p.evidence);
-        for(const p of b.localProof.media){const bytes=resolveBytes(inv,p.evidence);requireThat(sha(bytes)===p.sha256&&bytes.length===p.byteLength)}
+        const base=parse(resolveBytes(inv,a.base.stateBytes),{exact:true}),w=parse(resolveBytes(inv,a.wire));
+        const result=proveDisposition(inv,a,entries,base,w,b.ack,state,b.localProof);requireThat(result.status==='RECEIPT_CANDIDATE');
+        for(const d of b.disposition){const expected=result.dispositions.find(x=>x.entryId===d.entryId);requireThat(expected&&expected.logicalDigest===d.logicalDigest&&expected.decision===d.decision);const e=parse(resolveBytes(inv,d.evidence),{exact:true});keys(e,'proof digest');requireThat(same(e.proof,expected.proof)&&e.digest===D('disposition',canonical(e.proof)))}
       }
     }
     return true;
   }catch{return false}
+}
+
+// Raw, unreferenced evidence is retained and explicitly held, not silently
+// promoted into an entry or treated as a receipt. Staged evidence between
+// publication steps may also appear here; this is a per-item status, not GC.
+export function orphanEvidence(inv){
+  const refs=new Set();
+  for(const r of inv.records.values()){
+    const b=r.body,add=x=>{if(x?.id)refs.add(evidencePath(x.id))};
+    if(r.type==='entry')add(b.source.raw);
+    if(r.type==='intent'){add(b.base.stateBytes);add(b.planned.stateBytes);add(b.wire)}
+    if(r.type==='receipt'){add(b.committed.stateBytes);for(const d of b.disposition)add(d.evidence);for(const p of [...b.localProof.active,...b.localProof.media])add(p.evidence)}
+  }
+  return [...inv.raw.keys()].filter(p=>p.startsWith('p7-c1-evidence/')&&!refs.has(p)).map(path=>({path,status:'RECOVERY_HOLD'}));
 }

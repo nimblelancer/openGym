@@ -4,11 +4,12 @@ import {vault,bounded} from './storage.mjs';
 import {plan,compare,receiptStatus} from './planner.mjs';
 const B=v=>Buffer.from(canonical(v));
 export async function driver(fs,server){
-  const v=await vault(fs),auth=Object.freeze({owner:server.uid,server:server.base,epochId:id(),fixtureGeneration:server.fixtureGeneration}),fresh=new Set(),conflicts=new Set(),sent=new Set(),live=new Map(),observedBases=new Set();let busy=false;
+  const v=await vault(fs),auth=Object.freeze({owner:server.uid,server:server.base,epochId:id(),fixtureGeneration:server.fixtureGeneration}),fresh=new Set(),conflicts=new Set(),sent=new Set(),live=new Map(),observedBases=new Set();let busy=false,invalid=false;
   const hold=reason=>({status:'RECOVERY_HOLD',reason});
   const timeLeft=until=>{const left=until-Date.now();requireThat(left>0);return Math.min(left,LIMIT.io)};
   const request=(until,...args)=>bounded(()=>server.send(...args),timeLeft(until));
-  const assertAuthority=async(until=Date.now()+LIMIT.operation)=>{try{const me=await request(until,'/api/me');requireThat(me.status===200&&me.body?.user?.id===auth.owner&&server.base===auth.server&&server.fixtureGeneration===auth.fixtureGeneration);return me}catch(e){live.clear();throw e}};
+  const invalidate=()=>{invalid=true;live.clear();fresh.clear();conflicts.clear();observedBases.clear()};
+  const assertAuthority=async(until=Date.now()+LIMIT.operation)=>{try{requireThat(!invalid);const me=await request(until,'/api/me');requireThat(me.status===200&&me.body?.user?.id===auth.owner&&server.base===auth.server&&server.fixtureGeneration===auth.fixtureGeneration);return me}catch(e){invalidate();throw e}};
   const evidenceState=async(label,state,until)=>{const bytes=B(state);return {stateDigest:D(label,bytes),stateBytes:await v.evidence(bytes,until)}};
   async function capture(wire,ack,before,until){
     const me=await request(until,'/api/me'),data=await request(until,'/api/data'),rev=await request(until,'/api/data/rev'),after=await request(until,'/api/me');
@@ -18,11 +19,11 @@ export async function driver(fs,server){
   return {auth,v,live,fresh,readBase,
     async verify(receipt,old){const until=Date.now()+LIMIT.operation;try{const before=await assertAuthority(until),observation=await capture(old.wire,old.ack,before,until),inv=await v.check(until);const result=receiptStatus(inv,receipt,auth,live,observation);if(result.status!=='ACKNOWLEDGED_RETAINED_SCOPED')live.delete(receipt.id);return result}catch{live.delete(receipt.id);return hold('receipt-authority')}},
     async event(payload,kind='owned'){
-      const until=Date.now()+LIMIT.operation;
+      const until=Date.now()+LIMIT.operation;await assertAuthority(until);
       const b={eventId:id(),owner:auth.owner,server:auth.server,kind,at:Date.now(),payload};
       const source={medium:'synthetic-new-event',selector:null,raw:await v.evidence(B({eventId:b.eventId,...logical(b)}),until)};
       const entry=record('entry',{...b,source,logicalDigest:D('logical-entry',canonical(logical(b)))});
-      await v.record(entry,until);fresh.add(b.eventId);return entry;
+      await v.record(entry,until);await assertAuthority(until);fresh.add(b.eventId);return entry;
     },
     async attempt(entries,base,{stamped=true,transport,proof={active:[],media:[]},hook=async()=>{}}={}){
       if(busy)return hold('attempt-in-progress');busy=true;
@@ -49,7 +50,7 @@ export async function driver(fs,server){
         if(ack.status===409){
           // Only actual authenticated 409 enables one fresh replan. Do not
           // enable retry from missing or malformed acknowledgement.
-          await assertAuthority(until);await v.check(until);for(const r of entries)conflicts.add(r.body.eventId);
+          await assertAuthority(until);await v.check(until);const current=await readBase(until);requireThat(ack.body?.error==='conflict'&&ack.body.rev===current.rev&&same(ack.body.state,current.state));for(const r of entries)conflicts.add(r.body.eventId);
           return {status:'RECOVERY_HOLD',reason:'conflict-replan-required',intent,ack};
         }
         await bounded(()=>hook('after-ack'),timeLeft(until));guard();observation=await capture(wire,ack,before,until);
@@ -66,7 +67,7 @@ export async function driver(fs,server){
         guard();await v.record(receipt,until);
         await bounded(()=>hook('after-receipt'),timeLeft(until));guard();
         observation=await capture(wire,ack,before,until);await assertAuthority(until);
-        const inv=await v.check(until);live.set(receipt.id,{epochId:auth.epochId,digest:receipt.bodyDigest});
+        const inv=await v.check(until);guard();live.set(receipt.id,{epochId:auth.epochId,digest:receipt.bodyDigest});
         const final=receiptStatus(inv,receipt,auth,live,observation);
         if(final.status!=='ACKNOWLEDGED_RETAINED_SCOPED')live.delete(receipt.id);
         return {...final,intent,receipt,ack,observation};
